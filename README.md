@@ -197,13 +197,13 @@ caddy run --config Caddyfile
 
 #### Bot Detection
 
-The AppSec HTTP Handler supports CrowdSec [bot detection](https://docs.crowdsec.net/docs/next/appsec/bot_detection/intro/) (CrowdSec v1.8.0+).
+The AppSec HTTP Handler supports CrowdSec [bot detection](https://docs.crowdsec.net/docs/appsec/bot_detection/intro/) (CrowdSec v1.8.0+).
 Caddy does not follow redirects from the AppSec endpoint. Browser redirects are relayed through the challenge response.
 When AppSec requests a challenge, Caddy serves the page at the requested URL. Route `/crowdsec-internal/challenge/*` through the same AppSec handler so it can serve the assets and process the submission. These internal requests never reach the upstream, even when fail-open is enabled.
 Caddy forwards the response status, replaces matching headers, removes connection-specific headers and sets the content length. It sends each cookie separately and adds `Secure` on TLS connections to Caddy. If a proxy terminates TLS and forwards plain HTTP, Caddy cannot infer HTTPS from that connection.
 The handler records `challenge` in the request variables. Relaying a page, asset or submission result does not increment `crowdsec_requests_blocked`.
 
-A `challenge` decision coming from the Local API has no challenge to serve, and is enforced as a ban instead.
+A `challenge` decision from the Local API has no page to serve. Caddy enforces and records it as a `ban`.
 See [examples/bot-detection](examples/bot-detection) for a complete setup.
 
 Some things to keep in mind:

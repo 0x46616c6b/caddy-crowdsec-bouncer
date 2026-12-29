@@ -20,11 +20,15 @@ import (
 
 func TestChallengeRelay(t *testing.T) {
 	const submit = "/crowdsec-internal/challenge/submit"
+	const normalizedAsset = "/a/../crowdsec-internal//challenge/pow-worker.js?asset=1"
+	const normalizedSubmit = "/a/../crowdsec-internal//challenge/submit?proof=1"
 	const asset = "/crowdsec-internal/challenge/pow-worker.js"
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "192.0.2.1", r.Header.Get("X-Crowdsec-Appsec-Ip"))
-		switch r.Header.Get("X-Crowdsec-Appsec-Uri") {
-		case submit:
+		uri := r.Header.Get("X-Crowdsec-Appsec-Uri")
+		assert.Equal(t, r.Header.Get("X-Test-Original-URI"), uri)
+		switch uri {
+		case submit, normalizedSubmit:
 			assert.Equal(t, "20", r.Header.Get("X-Crowdsec-Appsec-Http-Version"))
 			body, err := io.ReadAll(r.Body)
 			assert.NoError(t, err)
@@ -33,7 +37,10 @@ func TestChallengeRelay(t *testing.T) {
 			assert.Equal(t, "proof", string(body))
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = io.WriteString(w, `{"action":"challenge","user_body_content":"ok","user_cookies":["__crowdsec_challenge=opaque; Path=/; HttpOnly","other=b"]}`)
-		case asset:
+		case normalizedAsset:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"action":"challenge","user_body_content":"worker()"}`)
+		case asset, normalizedAsset + "&allow":
 			w.WriteHeader(http.StatusOK)
 		case asset + "?allow":
 			w.WriteHeader(http.StatusForbidden)
@@ -41,8 +48,10 @@ func TestChallengeRelay(t *testing.T) {
 		case asset + "?log":
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = io.WriteString(w, `{"action":"log"}`)
-		default:
+		case asset + "?unavailable", "/ordinary":
 			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			t.Errorf("unexpected URI at AppSec: %q", uri)
 		}
 	}))
 	t.Cleanup(s.Close)
@@ -67,7 +76,7 @@ func TestChallengeRelay(t *testing.T) {
 		assert.NoError(t, h.ServeHTTP(w, r.WithContext(ctx), origin))
 		if r.URL.Path != "/ordinary" {
 			want := "ban"
-			if r.URL.Path == submit && r.URL.RawQuery == "" {
+			if r.RequestURI == submit || r.RequestURI == normalizedSubmit || r.RequestURI == normalizedAsset {
 				want = "challenge"
 			}
 			assert.Equal(t, want, caddyhttp.GetVar(ctx, httputils.RemediationVarKey))
@@ -87,6 +96,7 @@ func TestChallengeRelay(t *testing.T) {
 		req, err := http.NewRequestWithContext(t.Context(), method, front.URL+path, stream)
 		require.NoError(t, err)
 		req.Header.Set("X-Crowdsec-Appsec-Http-Version", "11")
+		req.Header.Set("X-Test-Original-URI", path)
 		resp, err := front.Client().Do(req)
 		require.NoError(t, err)
 		defer func() { assert.NoError(t, resp.Body.Close()) }()
@@ -95,19 +105,25 @@ func TestChallengeRelay(t *testing.T) {
 		return resp, string(data)
 	}
 
-	result, body := request(http.MethodPost, submit, "proof")
-	assert.Equal(t, http.StatusOK, result.StatusCode)
-	assert.Equal(t, "ok", body)
-	assert.Equal(t, []string{"__crowdsec_challenge=opaque; Path=/; HttpOnly; Secure", "other=b; Secure"}, result.Header.Values("Set-Cookie"))
+	for _, uri := range []string{submit, normalizedSubmit} {
+		result, body := request(http.MethodPost, uri, "proof")
+		assert.Equal(t, http.StatusOK, result.StatusCode)
+		assert.Equal(t, "ok", body)
+		assert.Equal(t, []string{"__crowdsec_challenge=opaque; Path=/; HttpOnly; Secure", "other=b; Secure"}, result.Header.Values("Set-Cookie"))
+	}
 
 	oversized, _ := request(http.MethodPost, submit+"?large", "proof-extra")
 	assert.Equal(t, http.StatusRequestEntityTooLarge, oversized.StatusCode)
 	assert.Empty(t, oversized.Header.Values("Set-Cookie"))
 
-	for _, path := range []string{asset, asset + "?allow", asset + "?log", asset + "?unavailable"} {
+	resp, js := request(http.MethodGet, normalizedAsset, "")
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "worker()", js)
+
+	for _, path := range []string{asset, normalizedAsset + "&allow", asset + "?allow", asset + "?log", asset + "?unavailable"} {
 		resp, _ := request(http.MethodGet, path, "")
 		assert.Equal(t, http.StatusForbidden, resp.StatusCode, path)
 	}
-	_, body = request(http.MethodGet, "/ordinary", "")
+	_, body := request(http.MethodGet, "/ordinary", "")
 	assert.Equal(t, "origin", body)
 }

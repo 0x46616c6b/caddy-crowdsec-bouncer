@@ -481,6 +481,10 @@ func Test_appsec_checkRequest_blockWithInvalidResponse(t *testing.T) {
 	}{
 		{"invalid response", respondWith("not json")},
 		{"empty response", respondWith("")},
+		{"invalid challenge header name", respondWith(`{"action":"challenge","user_body_content":"page","user_headers":{"Bad Name":["x"]}}`)},
+		{"invalid challenge header value", respondWith(`{"action":"challenge","user_body_content":"page","user_headers":{"X-Test":["a\nb"]}}`)},
+		{"ambiguous challenge headers", respondWith(`{"action":"challenge","user_body_content":"page","user_headers":{"X-Test":["a"],"x-test":["b"]}}`)},
+		{"invalid challenge cookie", respondWith(`{"action":"challenge","user_body_content":"page","user_cookies":["valid=a","b=x\ry"]}`)},
 		{"missing action", respondWith(`{"http_status":403}`)},
 		{"invalid status", respondWith(`{"action":"ban","http_status":1000}`)},
 		{"truncated response", truncated.URL},
@@ -497,6 +501,7 @@ func Test_appsec_checkRequest_blockWithInvalidResponse(t *testing.T) {
 				require.ErrorAs(t, err, &appSecErr)
 				assert.Equal(t, "ban", appSecErr.Action)
 				assert.Equal(t, http.StatusForbidden, appSecErr.StatusCode)
+				assert.Nil(t, appSecErr.Challenge)
 			})
 		}
 	}
@@ -532,6 +537,9 @@ func Test_appsec_checkRequest_customStatus(t *testing.T) {
 		{"custom blocked code with captcha", respondWith(http.StatusNotAcceptable, `{"action":"captcha","http_status":401}`), "captcha", http.StatusUnauthorized},
 		{"custom passed code", respondWith(http.StatusAccepted, `{"action":"allow","http_status":200}`), "", 0},
 		{"custom passed code without body", respondWith(http.StatusNoContent, `{"action":"allow","http_status":200}`), "", 0},
+		{"ban ignores unrelated challenge fields", respondWith(http.StatusOK, `{"action":"ban","http_status":403,"user_headers":{"X":"wrong type"}}`), "ban", http.StatusForbidden},
+		{"malformed challenge is a ban", respondWith(http.StatusOK, `{"action":"challenge","user_body_content":"page","user_headers":{"X":"wrong type"}}`), "ban", http.StatusForbidden},
+		{"challenge with custom blocked code", respondWith(http.StatusOK, `{"action":"challenge","http_status":307,"user_headers":{"Location":["/"]},"user_body_content":" "}`), "challenge", http.StatusTemporaryRedirect},
 		{"custom blocked code 200", respondWith(http.StatusOK, `{"action":"ban","http_status":403}`), "ban", http.StatusForbidden},
 		{"allow with unexpected status", respondWith(http.StatusTeapot, `{"action":"allow","http_status":200}`), "", 0},
 		{"custom blocked code 401", respondWith(http.StatusUnauthorized, `{"action":"ban","http_status":403}`), "ban", http.StatusForbidden},
@@ -815,6 +823,8 @@ func Test_appsec_checkRequest_metrics(t *testing.T) {
 		{name: "wrong path", apiURL: respondWith(http.StatusNotFound, "404 page not found\n"), expectedCalls: 1, expectedErrors: 1},
 		{name: "not appsec", apiURL: respondWith(http.StatusOK, "<html>Welcome</html>"), expectedCalls: 1, expectedErrors: 1},
 		{name: "proxy unavailable", apiURL: respondWith(http.StatusServiceUnavailable, ""), expectedCalls: 1, expectedErrors: 1},
+		{name: "challenge", apiURL: respondWith(http.StatusForbidden, `{"action":"challenge","user_body_content":"page"}`), expectedCalls: 1},
+		{name: "unusable challenge", apiURL: respondWith(http.StatusForbidden, `{"action":"challenge"}`), expectedCalls: 1, expectedErrors: 1},
 		{name: "block with invalid response", apiURL: respondWith(http.StatusForbidden, "not json"), expectedCalls: 1, expectedErrors: 1},
 		{name: "block with truncated response", apiURL: truncated.URL, expectedCalls: 1, expectedErrors: 1},
 
@@ -1047,12 +1057,16 @@ func TestAppSecSubmissionLimit(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			a := newAppSec(server.URL, "key", tt.limit, time.Second, true, zaptest.NewLogger(t), &metrics.Provider{})
-			r := httptest.NewRequest(http.MethodPost, "/crowdsec-internal/challenge/submit?test=1", bytes.NewReader(make([]byte, tt.size)))
+			body := bytes.NewReader(make([]byte, tt.size))
+			r := httptest.NewRequest(http.MethodPost, "/crowdsec-internal/challenge/submit?test=1", body)
 			r.ProtoMajor = tt.protoMajor
 			r.ContentLength = tt.contentLength
 			var blocked *AppSecError
 			require.ErrorAs(t, a.checkRequest(ctx, r), &blocked)
 			assert.Equal(t, http.StatusRequestEntityTooLarge, blocked.StatusCode)
+			if tt.contentLength > 0 {
+				assert.Equal(t, tt.size, body.Len(), "known oversized submissions must not be read")
+			}
 			assert.Equal(t, "ban", blocked.Action)
 		})
 	}

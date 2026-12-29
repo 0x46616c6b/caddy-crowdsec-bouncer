@@ -10,11 +10,13 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"strings"
 	"time"
 
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"go.uber.org/zap"
+	"golang.org/x/net/http/httpguts"
 
 	"github.com/hslatman/caddy-crowdsec-bouncer/internal/httputils"
 	"github.com/hslatman/caddy-crowdsec-bouncer/internal/metrics"
@@ -72,11 +74,8 @@ type appsecResponse struct {
 	Action     string `json:"action"`
 	StatusCode int    `json:"http_status"`
 
-	// The fields below are only set for the "challenge" action, and describe
-	// the response to relay to the client.
-	UserBodyContent string              `json:"user_body_content"`
-	UserHeaders     map[string][]string `json:"user_headers"`
-	UserCookies     []string            `json:"user_cookies"`
+	// Only a challenge needs a second decode of the response.
+	challenge *Challenge
 }
 
 // hopByHopHeaders are connection-specific headers that must not be forwarded to
@@ -97,8 +96,11 @@ var hopByHopHeaders = map[string]struct{}{
 }
 
 func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
-	err := a.inspectRequest(ctx, r)
-	if !strings.HasPrefix(r.URL.Path, challengePrefix) {
+	// Classify both forms locally, but send AppSec the original request URI.
+	clean := path.Clean(r.URL.Path)
+	submission := r.Method == http.MethodPost && clean == challengeSubmit
+	err := a.inspectRequest(ctx, r, submission)
+	if !strings.HasPrefix(r.URL.Path, challengePrefix) && !strings.HasPrefix(clean+"/", challengePrefix) {
 		return err
 	}
 
@@ -113,7 +115,7 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 	return appsecBan("internal challenge endpoint was not served")
 }
 
-func (a *appsec) inspectRequest(ctx context.Context, r *http.Request) error {
+func (a *appsec) inspectRequest(ctx context.Context, r *http.Request, submission bool) error {
 	if a.apiURL == "" {
 		return nil // AppSec component not enabled; skip check
 	}
@@ -125,8 +127,10 @@ func (a *appsec) inspectRequest(ctx context.Context, r *http.Request) error {
 	}
 
 	// Challenge proofs are finite even when HTTP/2 omits Content-Length.
-	submission := r.Method == http.MethodPost && r.URL.Path == challengeSubmit
-	var method = http.MethodGet
+	method := http.MethodGet
+	if submission {
+		method = http.MethodPost
+	}
 	var body io.ReadCloser = http.NoBody
 	var contentLength = 0
 	switch {
@@ -139,6 +143,9 @@ func (a *appsec) inspectRequest(ctx context.Context, r *http.Request) error {
 			limit := a.maxBodySize
 			if limit <= 0 {
 				limit = 10 << 20 // CrowdSec's default of 10 MiB
+			}
+			if r.ContentLength > int64(limit) {
+				return &AppSecError{Err: &http.MaxBytesError{Limit: int64(limit)}, Action: "ban", StatusCode: http.StatusRequestEntityTooLarge}
 			}
 			bodyReader = http.MaxBytesReader(nil, r.Body, int64(limit))
 		} else if a.maxBodySize > 0 {
@@ -230,24 +237,6 @@ func (a *appsec) inspectRequest(ctx context.Context, r *http.Request) error {
 	}
 	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
 
-	if resp.StatusCode == http.StatusForbidden {
-		decision, ok, _, err := readAppSecResponse(resp)
-		if errors.Is(err, context.Canceled) {
-			return clientWentAwayError()
-		}
-		if !ok {
-			// The AppSec component responds with 403 (its default blocked_http_code)
-			// when the request has to be blocked; only the details are missing, so
-			// the request is banned with the default status. Fail open doesn't apply:
-			// it covers an AppSec component that can't be used, not a block.
-			a.metricsProvider.IncrementTotalAppSecErrors()
-			a.logger.Error("no decision in appsec component response; blocking request", zap.Error(err), zap.String("appsec_url", a.apiURL))
-			return &AppSecError{Err: errors.New("appsec rule triggered"), Action: "ban", Duration: "", StatusCode: http.StatusForbidden}
-		}
-
-		return a.enforceDecision(decision)
-	}
-
 	// The AppSec component sends its decision with any status, so that a custom
 	// passed_http_code or blocked_http_code is honored, also when it's a status
 	// the AppSec component uses for its own errors, such as 401 or 500. Those
@@ -258,11 +247,24 @@ func (a *appsec) inspectRequest(ctx context.Context, r *http.Request) error {
 		return clientWentAwayError()
 	}
 	if ok {
-		if decision.Action == "allow" {
+		if decision.Action == "allow" && resp.StatusCode != http.StatusForbidden {
 			return nil
 		}
 
-		return a.enforceDecision(decision)
+		if decision.StatusCode != 0 && (decision.StatusCode < 200 || decision.StatusCode > 599) {
+			return a.invalidResponse("invalid status")
+		}
+		if decision.Action == "challenge" {
+			return a.challengeError(decision)
+		}
+		return &AppSecError{Err: errors.New("appsec rule triggered"), Action: decision.Action, StatusCode: decision.StatusCode}
+	}
+
+	// A 403 without a usable decision is still a block, even with fail-open.
+	if resp.StatusCode == http.StatusForbidden {
+		a.metricsProvider.IncrementTotalAppSecErrors()
+		a.logger.Error("no decision in appsec component response; blocking request", zap.Error(err), zap.String("appsec_url", a.apiURL))
+		return appsecBan("missing or unreadable decision")
 	}
 
 	if isEmptyPass(resp.StatusCode, empty) {
@@ -401,18 +403,16 @@ func readAppSecResponse(resp *http.Response) (decision appsecResponse, ok, empty
 		return decision, false, true, nil
 	}
 
+	// Challenge fields must never invalidate an unrelated decision. A malformed
+	// challenge still counts as a decision and is enforced as a ban.
 	ok = json.Unmarshal(responseBody, &decision) == nil && decision.Action != ""
+	if ok && decision.Action == "challenge" {
+		var c Challenge
+		if json.Unmarshal(responseBody, &c) == nil {
+			decision.challenge = &c
+		}
+	}
 	return decision, ok, false, nil
-}
-
-func (a *appsec) enforceDecision(decision appsecResponse) error {
-	if decision.StatusCode != 0 && (decision.StatusCode < 200 || decision.StatusCode > 599) {
-		return a.invalidResponse("invalid status")
-	}
-	if decision.Action == "challenge" {
-		return a.challengeError(decision)
-	}
-	return &AppSecError{Err: errors.New("appsec rule triggered"), Action: decision.Action, Duration: "", StatusCode: decision.StatusCode}
 }
 
 func (a *appsec) invalidResponse(reason string) *AppSecError {
@@ -428,9 +428,10 @@ func appsecBan(reason string) *AppSecError {
 // challengeError turns a "challenge" response from the AppSec component into an
 // [AppSecError] carrying the response to relay to the client. A challenge
 // without content can't be rendered, so it falls back to a ban, as required by
-// the challenge protocol (https://docs.crowdsec.net/docs/next/appsec/bot_detection/challenge_protocol/).
+// the challenge protocol (https://docs.crowdsec.net/docs/appsec/bot_detection/challenge_protocol/).
 func (a *appsec) challengeError(r appsecResponse) error {
-	if r.UserBodyContent == "" || r.StatusCode == http.StatusNoContent || r.StatusCode == http.StatusResetContent || r.StatusCode == http.StatusNotModified {
+	c := r.challenge
+	if c == nil || c.Body == "" || r.StatusCode == http.StatusNoContent || r.StatusCode == http.StatusResetContent || r.StatusCode == http.StatusNotModified {
 		return a.invalidResponse("unusable challenge")
 	}
 
@@ -441,11 +442,28 @@ func (a *appsec) challengeError(r appsecResponse) error {
 
 	// Framing headers describe the AppSec component's response, not the one
 	// relayed to the client, so they're dropped and left to the server to set.
-	headers := make(http.Header, len(r.UserHeaders))
-	for key, values := range r.UserHeaders {
+	headers := make(http.Header, len(c.Headers))
+	for key, values := range c.Headers {
+		if !httpguts.ValidHeaderFieldName(key) {
+			return a.invalidResponse("invalid challenge header name")
+		}
 		key = http.CanonicalHeaderKey(key)
-		headers[key] = append(headers[key], values...)
+		if _, exists := headers[key]; exists {
+			return a.invalidResponse("ambiguous challenge header")
+		}
+		for _, value := range values {
+			if !httpguts.ValidHeaderFieldValue(value) {
+				return a.invalidResponse("invalid challenge header value")
+			}
+		}
+		headers[key] = values
 	}
+	for _, cookie := range c.Cookies {
+		if cookie == "" || !httpguts.ValidHeaderFieldValue(cookie) {
+			return a.invalidResponse("invalid challenge cookie")
+		}
+	}
+
 	// Connection can name additional fields to drop.
 	for _, value := range headers.Values("Connection") {
 		for token := range strings.SplitSeq(value, ",") {
@@ -456,16 +474,13 @@ func (a *appsec) challengeError(r appsecResponse) error {
 		headers.Del(key)
 	}
 	headers.Del("Content-Length")
+	c.Headers = headers
 
 	return &AppSecError{
 		Err:        errors.New("appsec challenge requested"),
 		Action:     "challenge",
 		StatusCode: statusCode,
-		Challenge: &Challenge{
-			Headers: headers,
-			Cookies: r.UserCookies,
-			Body:    r.UserBodyContent,
-		},
+		Challenge:  c,
 	}
 }
 
