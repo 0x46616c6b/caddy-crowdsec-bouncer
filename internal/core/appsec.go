@@ -20,6 +20,11 @@ import (
 	"github.com/hslatman/caddy-crowdsec-bouncer/internal/metrics"
 )
 
+const (
+	challengePrefix = "/crowdsec-internal/challenge/"
+	challengeSubmit = challengePrefix + "submit"
+)
+
 type appsec struct {
 	apiURL          string
 	apiKey          string
@@ -68,7 +73,7 @@ type appsecResponse struct {
 	StatusCode int    `json:"http_status"`
 
 	// The fields below are only set for the "challenge" action, and describe
-	// the response to relay to the client as-is.
+	// the response to relay to the client.
 	UserBodyContent string              `json:"user_body_content"`
 	UserHeaders     map[string][]string `json:"user_headers"`
 	UserCookies     []string            `json:"user_cookies"`
@@ -92,6 +97,23 @@ var hopByHopHeaders = map[string]struct{}{
 }
 
 func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
+	err := a.inspectRequest(ctx, r)
+	if !strings.HasPrefix(r.URL.Path, challengePrefix) {
+		return err
+	}
+
+	// Only AppSec can serve internal endpoints. Never pass an allow, log
+	// or fail-open result on these paths to the origin.
+	if err != nil {
+		decision, ok := errors.AsType[*AppSecError](err)
+		if !ok || (decision.Action != "allow" && decision.Action != "log") {
+			return err
+		}
+	}
+	return appsecBan("internal challenge endpoint was not served")
+}
+
+func (a *appsec) inspectRequest(ctx context.Context, r *http.Request) error {
 	if a.apiURL == "" {
 		return nil // AppSec component not enabled; skip check
 	}
@@ -103,7 +125,7 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 	}
 
 	// Challenge proofs are finite even when HTTP/2 omits Content-Length.
-	submission := r.Method == http.MethodPost && r.URL.Path == "/crowdsec-internal/challenge/submit"
+	submission := r.Method == http.MethodPost && r.URL.Path == challengeSubmit
 	var method = http.MethodGet
 	var body io.ReadCloser = http.NoBody
 	var contentLength = 0
@@ -177,6 +199,7 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 	// only the origin-form (path and query) is forwarded; absolute-form request
 	// targets result in a URI with a scheme, which CrowdSec (1.8.3+) rejects.
 	a.setAppSecHeaders(req, originalIP.String(), r.URL.RequestURI(), r.Host, r.Method, r.Header.Get("User-Agent"))
+	req.Header.Set("X-Crowdsec-Appsec-Http-Version", fmt.Sprintf("%d%d", r.ProtoMajor, r.ProtoMinor))
 
 	// explicitly setting the content length results in CrowdSec (1.6.4) properly
 	// accepting the request body. Without this the Content-Length header won't be
@@ -384,7 +407,7 @@ func readAppSecResponse(resp *http.Response) (decision appsecResponse, ok, empty
 
 func (a *appsec) enforceDecision(decision appsecResponse) error {
 	if decision.StatusCode != 0 && (decision.StatusCode < 200 || decision.StatusCode > 599) {
-		return appsecBan(errors.New("invalid appsec response"))
+		return a.invalidResponse("invalid status")
 	}
 	if decision.Action == "challenge" {
 		return a.challengeError(decision)
@@ -392,8 +415,14 @@ func (a *appsec) enforceDecision(decision appsecResponse) error {
 	return &AppSecError{Err: errors.New("appsec rule triggered"), Action: decision.Action, Duration: "", StatusCode: decision.StatusCode}
 }
 
-func appsecBan(err error) *AppSecError {
-	return &AppSecError{Err: err, Action: "ban", StatusCode: http.StatusForbidden}
+func (a *appsec) invalidResponse(reason string) *AppSecError {
+	a.metricsProvider.IncrementTotalAppSecErrors()
+	a.logger.Warn("invalid appsec response, serving ban", zap.String("reason", reason))
+	return appsecBan(reason)
+}
+
+func appsecBan(reason string) *AppSecError {
+	return &AppSecError{Err: errors.New(reason), Action: "ban", StatusCode: http.StatusForbidden}
 }
 
 // challengeError turns a "challenge" response from the AppSec component into an
@@ -402,8 +431,7 @@ func appsecBan(err error) *AppSecError {
 // the challenge protocol (https://docs.crowdsec.net/docs/next/appsec/bot_detection/challenge_protocol/).
 func (a *appsec) challengeError(r appsecResponse) error {
 	if r.UserBodyContent == "" || r.StatusCode == http.StatusNoContent || r.StatusCode == http.StatusResetContent || r.StatusCode == http.StatusNotModified {
-		a.logger.Warn("appsec challenge cannot be served, falling back to ban")
-		return appsecBan(errors.New("unusable appsec challenge"))
+		return a.invalidResponse("unusable challenge")
 	}
 
 	statusCode := r.StatusCode
@@ -434,10 +462,9 @@ func (a *appsec) challengeError(r appsecResponse) error {
 		Action:     "challenge",
 		StatusCode: statusCode,
 		Challenge: &Challenge{
-			StatusCode: statusCode,
-			Headers:    headers,
-			Cookies:    r.UserCookies,
-			Body:       r.UserBodyContent,
+			Headers: headers,
+			Cookies: r.UserCookies,
+			Body:    r.UserBodyContent,
 		},
 	}
 }

@@ -50,6 +50,7 @@ func Test_remediationFrom(t *testing.T) {
 		{"allow", remediationAllow},
 		{"captcha", remediationCaptcha},
 		{"throttle", remediationThrottle},
+		{"challenge", remediationChallenge},
 		{"ban", remediationBan},
 		{"mfa", remediationUnknown},
 		{"", remediationUnknown},
@@ -68,7 +69,8 @@ func Test_remediationOrdering(t *testing.T) {
 	assert.Less(t, remediationAllow, remediationCaptcha)
 	assert.Less(t, remediationCaptcha, remediationThrottle)
 	assert.Less(t, remediationThrottle, remediationUnknown)
-	assert.Less(t, remediationUnknown, remediationBan)
+	assert.Less(t, remediationUnknown, remediationChallenge)
+	assert.Less(t, remediationChallenge, remediationBan)
 }
 
 func Test_selectDecision(t *testing.T) {
@@ -91,6 +93,22 @@ func Test_selectDecision(t *testing.T) {
 			name:      "single decision",
 			decisions: []*models.Decision{newTestDecision(1, "ban")},
 			wantID:    1,
+		},
+		{
+			name: "challenge takes precedence over an unknown decision",
+			decisions: []*models.Decision{
+				newTestDecision(1, "mfa"),
+				newTestDecision(2, "challenge"),
+			},
+			wantID: 2,
+		},
+		{
+			name: "ban takes precedence over challenge",
+			decisions: []*models.Decision{
+				newTestDecision(1, "challenge"),
+				newTestDecision(2, "ban"),
+			},
+			wantID: 2,
 		},
 		{
 			name: "ban wins over captcha",

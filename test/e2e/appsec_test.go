@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	_ "github.com/caddyserver/caddy/v2/modules/metrics" // expose the admin /metrics endpoint
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -41,6 +42,58 @@ func TestAppSecAllowsBenignRequest(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Equal(t, allowedBody, body)
+}
+
+func TestAppSecChallengeRelay(t *testing.T) {
+	container := sharedAppSec(t)
+	h := testutils.NewHarness(t)
+	h.Load(t, config(t, h, container, withAppSec(container.AppSecUrl()), withMetricsInterval("1h"), func(b *builder) {
+		b.app["enable_caddy_metrics"] = true
+	}))
+	ip := testutils.NextTestIP(t)
+
+	resp, page := h.Get(t, "/test-challenge", ip)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.NotEmpty(t, resp.Header.Get("Content-Security-Policy"))
+	assert.Contains(t, resp.Header.Get("Content-Type"), "text/html")
+	assert.Contains(t, page, "/crowdsec-internal/challenge/fpscanner.js")
+
+	for _, asset := range []string{"fpscanner.js", "pow-worker.js"} {
+		resp, body := h.Get(t, "/crowdsec-internal/challenge/"+asset, ip)
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Contains(t, resp.Header.Get("Content-Type"), "javascript")
+		assert.NotEmpty(t, body)
+	}
+
+	resp, body := h.Post(t, "/crowdsec-internal/challenge/submit", "application/x-www-form-urlencoded", strings.NewReader("invalid"), ip)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.JSONEq(t, `{"status":"failed"}`, body)
+	assert.Empty(t, resp.Cookies())
+
+	// Use a test-only grant to exercise a real cookie without a browser.
+	const target = "/test-grant?source=caddy"
+	resp, _ = h.Get(t, target, ip)
+	require.Equal(t, http.StatusTemporaryRedirect, resp.StatusCode)
+	assert.Equal(t, target, resp.Header.Get("Location"))
+	cookies := resp.Cookies()
+	require.Len(t, cookies, 1)
+	assert.Equal(t, "__crowdsec_challenge", cookies[0].Name)
+	assert.True(t, cookies[0].HttpOnly)
+
+	for _, path := range []string{target, "/test-challenge"} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+h.HTTPAddr+path, http.NoBody)
+		require.NoError(t, err)
+		req.AddCookie(cookies[0])
+		resp, body := h.Do(t, req, ip)
+		assert.Equal(t, http.StatusOK, resp.StatusCode, path)
+		assert.Equal(t, allowedBody, body, path)
+	}
+
+	// A page, its assets and the grant are one exchange, not a series of bans.
+	status, metrics := h.AdminGet(t, "/metrics")
+	require.Equal(t, http.StatusOK, status)
+	require.Contains(t, metrics, "crowdsec_requests_processed{")
+	assert.NotContains(t, metrics, "crowdsec_requests_blocked{")
 }
 
 func TestAppSecBlocksAttackPath(t *testing.T) {

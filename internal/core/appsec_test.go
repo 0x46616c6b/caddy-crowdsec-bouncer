@@ -481,6 +481,8 @@ func Test_appsec_checkRequest_blockWithInvalidResponse(t *testing.T) {
 	}{
 		{"invalid response", respondWith("not json")},
 		{"empty response", respondWith("")},
+		{"missing action", respondWith(`{"http_status":403}`)},
+		{"invalid status", respondWith(`{"action":"ban","http_status":1000}`)},
 		{"truncated response", truncated.URL},
 	}
 	for _, tt := range tests {
@@ -901,9 +903,8 @@ func Test_appsec_checkRequest_challenge(t *testing.T) {
 			expectedAction: "challenge",
 			expectedStatus: http.StatusOK,
 			expectedChallenge: &Challenge{
-				StatusCode: http.StatusOK,
-				Headers:    http.Header{"Content-Type": {"text/html"}, "Cache-Control": {"no-cache, no-store"}},
-				Body:       "<html>challenge</html>",
+				Headers: http.Header{"Content-Type": {"text/html"}, "Cache-Control": {"no-cache, no-store"}},
+				Body:    "<html>challenge</html>",
 			},
 		},
 		{
@@ -913,10 +914,9 @@ func Test_appsec_checkRequest_challenge(t *testing.T) {
 			expectedAction: "challenge",
 			expectedStatus: http.StatusOK,
 			expectedChallenge: &Challenge{
-				StatusCode: http.StatusOK,
-				Headers:    http.Header{"Content-Type": {"application/json"}},
-				Cookies:    []string{"__crowdsec_challenge=a; Path=/", "other=b"},
-				Body:       `{"status":"ok"}`,
+				Headers: http.Header{"Content-Type": {"application/json"}},
+				Cookies: []string{"__crowdsec_challenge=a; Path=/", "other=b"},
+				Body:    `{"status":"ok"}`,
 			},
 		},
 		{
@@ -926,9 +926,8 @@ func Test_appsec_checkRequest_challenge(t *testing.T) {
 			expectedAction: "challenge",
 			expectedStatus: http.StatusTemporaryRedirect,
 			expectedChallenge: &Challenge{
-				StatusCode: http.StatusTemporaryRedirect,
-				Headers:    http.Header{"Location": {"/"}},
-				Body:       " ",
+				Headers: http.Header{"Location": {"/"}},
+				Body:    " ",
 			},
 		},
 		{
@@ -938,9 +937,8 @@ func Test_appsec_checkRequest_challenge(t *testing.T) {
 			expectedAction: "challenge",
 			expectedStatus: http.StatusOK,
 			expectedChallenge: &Challenge{
-				StatusCode: http.StatusOK,
-				Headers:    http.Header{"Content-Type": {"text/html"}},
-				Body:       "x",
+				Headers: http.Header{"Content-Type": {"text/html"}},
+				Body:    "x",
 			},
 		},
 		{
@@ -949,21 +947,9 @@ func Test_appsec_checkRequest_challenge(t *testing.T) {
 			expectedAction: "challenge",
 			expectedStatus: http.StatusOK,
 			expectedChallenge: &Challenge{
-				StatusCode: http.StatusOK,
-				Headers:    http.Header{},
-				Body:       "x",
+				Headers: http.Header{},
+				Body:    "x",
 			},
-		},
-		{
-			name:           "empty forbidden response",
-			expectedAction: "ban",
-			expectedStatus: http.StatusForbidden,
-		},
-		{
-			name:           "malformed forbidden response",
-			response:       `{"action":"challenge"`,
-			expectedAction: "ban",
-			expectedStatus: http.StatusForbidden,
 		},
 		{
 			name:           "invalid challenge status",
@@ -1077,7 +1063,7 @@ func TestAppSecUnexpectedStatusRespectsFailOpen(t *testing.T) {
 	caddyhttp.SetVar(ctx, caddyhttp.ClientIPVarKey, "192.0.2.1")
 	ctx, _ = httputils.EnsureIP(ctx)
 
-	for _, status := range []int{http.StatusNotFound, http.StatusServiceUnavailable, http.StatusFound} {
+	for _, status := range []int{401, 404, 500, 503, 302} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/other" {
@@ -1089,8 +1075,11 @@ func TestAppSecUnexpectedStatusRespectsFailOpen(t *testing.T) {
 			}))
 			t.Cleanup(server.Close)
 
+			registry := prometheus.NewRegistry()
+			provider, err := metrics.NewProvider(metrics.Config{CaddyMetricsRegistry: registry, Logger: zaptest.NewLogger(t)})
+			require.NoError(t, err)
 			for _, failOpen := range []bool{false, true} {
-				a := newAppSec(server.URL, "key", 0, time.Second, failOpen, zaptest.NewLogger(t), &metrics.Provider{})
+				a := newAppSec(server.URL, "key", 0, time.Second, failOpen, zaptest.NewLogger(t), provider)
 				err := a.checkRequest(ctx, httptest.NewRequest(http.MethodGet, "/", nil))
 				if failOpen {
 					assert.NoError(t, err)
@@ -1098,6 +1087,8 @@ func TestAppSecUnexpectedStatusRespectsFailOpen(t *testing.T) {
 					assert.Error(t, err)
 				}
 			}
+
+			assert.Equal(t, float64(2), counterValue(t, registry, "crowdsec_appsec_lapi_requests_failures_total"))
 		})
 	}
 }
