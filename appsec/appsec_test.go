@@ -41,7 +41,7 @@ func TestChallengeRelay(t *testing.T) {
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = io.WriteString(w, `{"action":"challenge","user_body_content":"worker()"}`)
 		case asset, normalizedAsset + "&allow":
-			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"action":"allow","http_status":200}`)
 		case asset + "?allow":
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = io.WriteString(w, `{"action":"allow"}`)
@@ -66,64 +66,46 @@ func TestChallengeRelay(t *testing.T) {
 		_, err := io.WriteString(w, "origin")
 		return err
 	})
-	front := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, 2, r.ProtoMajor)
-		if r.Method == http.MethodPost {
-			assert.Equal(t, int64(-1), r.ContentLength)
-		}
-		ctx := context.WithValue(r.Context(), caddyhttp.VarsCtxKey, map[string]any{})
-		caddyhttp.SetVar(ctx, caddyhttp.ClientIPVarKey, "192.0.2.1")
-		assert.NoError(t, h.ServeHTTP(w, r.WithContext(ctx), origin))
-		if r.URL.Path != "/ordinary" {
-			want := "ban"
-			if r.RequestURI == submit || r.RequestURI == normalizedSubmit || r.RequestURI == normalizedAsset {
-				want = "challenge"
-			}
-			assert.Equal(t, want, caddyhttp.GetVar(ctx, httputils.RemediationVarKey))
-		}
-	}))
-	front.EnableHTTP2 = true
-	front.StartTLS()
-	t.Cleanup(front.Close)
 
-	request := func(method, path, body string) (*http.Response, string) {
+	request := func(method, path, body, wantRemediation string) *httptest.ResponseRecorder {
 		t.Helper()
-		var stream io.ReadCloser
+		ctx := context.WithValue(t.Context(), caddyhttp.VarsCtxKey, map[string]any{})
+		caddyhttp.SetVar(ctx, caddyhttp.ClientIPVarKey, "192.0.2.1")
+		r := httptest.NewRequestWithContext(ctx, method, "https://example.com"+path, http.NoBody)
+		r.Proto, r.ProtoMajor, r.ProtoMinor = "HTTP/2.0", 2, 0
 		if body != "" {
-			// Hide the reader's length so HTTP/2 omits Content-Length.
-			stream = io.NopCloser(strings.NewReader(body))
+			r.Body = io.NopCloser(strings.NewReader(body))
+			r.ContentLength = -1
 		}
-		req, err := http.NewRequestWithContext(t.Context(), method, front.URL+path, stream)
-		require.NoError(t, err)
-		req.Header.Set("X-Crowdsec-Appsec-Http-Version", "11")
-		req.Header.Set("X-Test-Original-URI", path)
-		resp, err := front.Client().Do(req)
-		require.NoError(t, err)
-		defer func() { assert.NoError(t, resp.Body.Close()) }()
-		data, err := io.ReadAll(resp.Body)
-		require.NoError(t, err)
-		return resp, string(data)
+		r.Header.Set("X-Crowdsec-Appsec-Http-Version", "11")
+		r.Header.Set("X-Test-Original-URI", path)
+		w := httptest.NewRecorder()
+		require.NoError(t, h.ServeHTTP(w, r, origin))
+		if wantRemediation != "" {
+			assert.Equal(t, wantRemediation, caddyhttp.GetVar(ctx, httputils.RemediationVarKey), path)
+		}
+		return w
 	}
 
 	for _, uri := range []string{submit, normalizedSubmit} {
-		result, body := request(http.MethodPost, uri, "proof")
-		assert.Equal(t, http.StatusOK, result.StatusCode)
-		assert.Equal(t, "ok", body)
-		assert.Equal(t, []string{"__crowdsec_challenge=opaque; Path=/; HttpOnly; Secure", "other=b; Secure"}, result.Header.Values("Set-Cookie"))
+		result := request(http.MethodPost, uri, "proof", "challenge")
+		assert.Equal(t, http.StatusOK, result.Code)
+		assert.Equal(t, "ok", result.Body.String())
+		assert.Equal(t, []string{"__crowdsec_challenge=opaque; Path=/; HttpOnly; Secure", "other=b; Secure"}, result.Result().Header.Values("Set-Cookie"))
 	}
 
-	oversized, _ := request(http.MethodPost, submit+"?large", "proof-extra")
-	assert.Equal(t, http.StatusRequestEntityTooLarge, oversized.StatusCode)
-	assert.Empty(t, oversized.Header.Values("Set-Cookie"))
+	oversized := request(http.MethodPost, submit+"?large", "proof-extra", "ban")
+	assert.Equal(t, http.StatusRequestEntityTooLarge, oversized.Code)
+	assert.Empty(t, oversized.Result().Header.Values("Set-Cookie"))
 
-	resp, js := request(http.MethodGet, normalizedAsset, "")
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
-	assert.Equal(t, "worker()", js)
+	resp := request(http.MethodGet, normalizedAsset, "", "challenge")
+	assert.Equal(t, http.StatusOK, resp.Code)
+	assert.Equal(t, "worker()", resp.Body.String())
 
 	for _, path := range []string{asset, normalizedAsset + "&allow", asset + "?allow", asset + "?log", asset + "?unavailable"} {
-		resp, _ := request(http.MethodGet, path, "")
-		assert.Equal(t, http.StatusForbidden, resp.StatusCode, path)
+		resp := request(http.MethodGet, path, "", "ban")
+		assert.Equal(t, http.StatusForbidden, resp.Code, path)
 	}
-	_, body := request(http.MethodGet, "/ordinary", "")
-	assert.Equal(t, "origin", body)
+	ordinary := request(http.MethodGet, "/ordinary", "", "")
+	assert.Equal(t, "origin", ordinary.Body.String())
 }

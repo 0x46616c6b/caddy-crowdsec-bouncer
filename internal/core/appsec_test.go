@@ -383,6 +383,7 @@ func Test_appsec_checkRequest_failClosedHandlerError(t *testing.T) {
 		return s.URL
 	}
 
+	const invalidURL = "http://[::1"
 	unreachable := httptest.NewServer(http.NotFoundHandler())
 	unreachable.Close()
 
@@ -409,7 +410,7 @@ func Test_appsec_checkRequest_failClosedHandlerError(t *testing.T) {
 	}{
 		{"unavailable", unreachable.URL, http.StatusServiceUnavailable, "appsec component unavailable"},
 		{"timeout", hanging.URL, http.StatusServiceUnavailable, "appsec component timed out"},
-		{"invalid URL", "http://[::1", http.StatusInternalServerError, "invalid appsec component URL"},
+		{"invalid URL", invalidURL, http.StatusInternalServerError, "invalid appsec component URL"},
 		{"not authenticated", respondWith(http.StatusUnauthorized, ""), http.StatusInternalServerError, "appsec component not authenticated: 401 Unauthorized"},
 		{"internal error", respondWith(http.StatusInternalServerError, ""), http.StatusInternalServerError, "appsec component internal error: 500 Internal Server Error"},
 		{"wrong path", respondWith(http.StatusNotFound, "404 page not found\n"), http.StatusInternalServerError, "appsec component returned unexpected status: 404 Not Found"},
@@ -428,8 +429,11 @@ func Test_appsec_checkRequest_failClosedHandlerError(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/path", http.NoBody)
 
-			a := newAppSec(tt.apiURL, "test-apikey", 0, timeout, false, logger, &metrics.Provider{})
-			err := a.checkRequest(ctx, r)
+			registry := prometheus.NewRegistry()
+			provider, err := metrics.NewProvider(metrics.Config{CaddyMetricsRegistry: registry, Logger: logger})
+			require.NoError(t, err)
+			a := newAppSec(tt.apiURL, "test-apikey", 0, timeout, false, logger, provider)
+			err = a.checkRequest(ctx, r)
 
 			// Caddy finds the status with a type assertion, not errors.As, and
 			// ServeHTTP returns this error as is.
@@ -440,8 +444,17 @@ func Test_appsec_checkRequest_failClosedHandlerError(t *testing.T) {
 			assert.NotContains(t, err.Error(), strings.TrimPrefix(tt.apiURL, "http://"),
 				"the AppSec address must not be exposed through the error")
 
-			a = newAppSec(tt.apiURL, "test-apikey", 0, timeout, true, logger, &metrics.Provider{})
+			// Invalid URLs fail locally, before any AppSec call.
+			wantFailures := float64(1)
+			if tt.apiURL == invalidURL {
+				wantFailures = 0
+			}
+			const failures = "crowdsec_appsec_lapi_requests_failures_total"
+			assert.Equal(t, wantFailures, counterValue(t, registry, failures))
+
+			a = newAppSec(tt.apiURL, "test-apikey", 0, timeout, true, logger, provider)
 			assert.NoError(t, a.checkRequest(ctx, r), "fail open must let the request through")
+			assert.Equal(t, 2*wantFailures, counterValue(t, registry, failures))
 		})
 	}
 }
@@ -485,6 +498,9 @@ func Test_appsec_checkRequest_blockWithInvalidResponse(t *testing.T) {
 		{"invalid challenge header value", respondWith(`{"action":"challenge","user_body_content":"page","user_headers":{"X-Test":["a\nb"]}}`)},
 		{"ambiguous challenge headers", respondWith(`{"action":"challenge","user_body_content":"page","user_headers":{"X-Test":["a"],"x-test":["b"]}}`)},
 		{"invalid challenge cookie", respondWith(`{"action":"challenge","user_body_content":"page","user_cookies":["valid=a","b=x\ry"]}`)},
+		{"invalid challenge status", respondWith(`{"action":"challenge","http_status":1000,"user_body_content":"x"}`)},
+		{"challenge status forbids a body", respondWith(`{"action":"challenge","http_status":204,"user_body_content":"x"}`)},
+		{"challenge without content falls back to ban", respondWith(`{"action":"challenge","http_status":200}`)},
 		{"missing action", respondWith(`{"http_status":403}`)},
 		{"invalid status", respondWith(`{"action":"ban","http_status":1000}`)},
 		{"truncated response", truncated.URL},
@@ -809,6 +825,7 @@ func Test_appsec_checkRequest_metrics(t *testing.T) {
 		// the response is read and acted on
 		{name: "allowed", apiURL: respondWith(http.StatusOK, `{"action":"allow","http_status":200}`), expectedCalls: 1},
 		{name: "blocked", apiURL: respondWith(http.StatusForbidden, `{"action":"ban","http_status":403}`), expectedCalls: 1},
+		{name: "challenge", apiURL: respondWith(http.StatusForbidden, `{"action":"challenge","user_body_content":"page"}`), expectedCalls: 1},
 		{name: "custom passed code", apiURL: respondWith(http.StatusAccepted, `{"action":"allow","http_status":200}`), expectedCalls: 1},
 		{name: "custom passed code without body", apiURL: respondWith(http.StatusNoContent, ""), expectedCalls: 1},
 		{name: "custom blocked code", apiURL: respondWith(http.StatusTeapot, `{"action":"ban","http_status":403}`), expectedCalls: 1},
@@ -823,7 +840,6 @@ func Test_appsec_checkRequest_metrics(t *testing.T) {
 		{name: "wrong path", apiURL: respondWith(http.StatusNotFound, "404 page not found\n"), expectedCalls: 1, expectedErrors: 1},
 		{name: "not appsec", apiURL: respondWith(http.StatusOK, "<html>Welcome</html>"), expectedCalls: 1, expectedErrors: 1},
 		{name: "proxy unavailable", apiURL: respondWith(http.StatusServiceUnavailable, ""), expectedCalls: 1, expectedErrors: 1},
-		{name: "challenge", apiURL: respondWith(http.StatusForbidden, `{"action":"challenge","user_body_content":"page"}`), expectedCalls: 1},
 		{name: "unusable challenge", apiURL: respondWith(http.StatusForbidden, `{"action":"challenge"}`), expectedCalls: 1, expectedErrors: 1},
 		{name: "block with invalid response", apiURL: respondWith(http.StatusForbidden, "not json"), expectedCalls: 1, expectedErrors: 1},
 		{name: "block with truncated response", apiURL: truncated.URL, expectedCalls: 1, expectedErrors: 1},
@@ -907,9 +923,10 @@ func Test_appsec_checkRequest_challenge(t *testing.T) {
 		expectedChallenge *Challenge
 	}{
 		{
-			name: "challenge page",
+			name: "challenge page keeps content headers and drops framing headers",
 			response: `{"action":"challenge","http_status":200,"user_body_content":"<html>challenge</html>",
-				"user_headers":{"content-type":["text/html"],"Cache-Control":["no-cache, no-store"]}}`,
+				"user_headers":{"content-type":["text/html"],"Cache-Control":["no-cache, no-store"],
+					"content-length":["42"],"Transfer-Encoding":["chunked"],"Connection":["close, X-Remove"],"x-remove":["private"]}}`,
 			expectedAction: "challenge",
 			expectedStatus: http.StatusOK,
 			expectedChallenge: &Challenge{
@@ -941,17 +958,6 @@ func Test_appsec_checkRequest_challenge(t *testing.T) {
 			},
 		},
 		{
-			name: "challenge framing headers are dropped",
-			response: `{"action":"challenge","http_status":200,"user_body_content":"x",
-				"user_headers":{"Content-Type":["text/html"],"content-length":["42"],"Transfer-Encoding":["chunked"],"Connection":["close, X-Remove"],"x-remove":["private"]}}`,
-			expectedAction: "challenge",
-			expectedStatus: http.StatusOK,
-			expectedChallenge: &Challenge{
-				Headers: http.Header{"Content-Type": {"text/html"}},
-				Body:    "x",
-			},
-		},
-		{
 			name:           "challenge without status defaults to 200",
 			response:       `{"action":"challenge","user_body_content":"x"}`,
 			expectedAction: "challenge",
@@ -962,24 +968,6 @@ func Test_appsec_checkRequest_challenge(t *testing.T) {
 			},
 		},
 		{
-			name:           "invalid challenge status",
-			response:       `{"action":"challenge","http_status":1000,"user_body_content":"x"}`,
-			expectedAction: "ban",
-			expectedStatus: http.StatusForbidden,
-		},
-		{
-			name:           "challenge status forbids a body",
-			response:       `{"action":"challenge","http_status":204,"user_body_content":"x"}`,
-			expectedAction: "ban",
-			expectedStatus: http.StatusForbidden,
-		},
-		{
-			name:           "challenge without content falls back to ban",
-			response:       `{"action":"challenge","http_status":200}`,
-			expectedAction: "ban",
-			expectedStatus: http.StatusForbidden,
-		},
-		{
 			name:           "ban",
 			response:       `{"action":"ban","http_status":403}`,
 			expectedAction: "ban",
@@ -988,15 +976,7 @@ func Test_appsec_checkRequest_challenge(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			h := http.NewServeMux()
-			h.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
-				w.WriteHeader(http.StatusForbidden)
-				_, _ = w.Write([]byte(tt.response))
-			})
-
-			s := httptest.NewServer(h)
-			t.Cleanup(s.Close)
-
+			s, _ := countingServer(t, http.StatusForbidden, tt.response)
 			r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/path", http.NoBody)
 
 			a := newAppSec(s.URL, "test-apikey", 0, 2*time.Second, false, logger, &metrics.Provider{})
@@ -1095,41 +1075,6 @@ func TestAppSecSubmissionLimit(t *testing.T) {
 				assert.Equal(t, tt.size, body.Len(), "known oversized submissions must not be read")
 			}
 			assert.Equal(t, "ban", blocked.Action)
-		})
-	}
-}
-
-func TestAppSecUnexpectedStatusRespectsFailOpen(t *testing.T) {
-	ctx := newCaddyVarsContext(t.Context())
-	caddyhttp.SetVar(ctx, caddyhttp.ClientIPVarKey, "192.0.2.1")
-	ctx, _ = httputils.EnsureIP(ctx)
-
-	for _, status := range []int{401, 404, 500, 503, 302} {
-		t.Run(http.StatusText(status), func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/other" {
-					t.Error("AppSec redirects must not be followed")
-					return
-				}
-				w.Header().Set("Location", "/other")
-				w.WriteHeader(status)
-			}))
-			t.Cleanup(server.Close)
-
-			registry := prometheus.NewRegistry()
-			provider, err := metrics.NewProvider(metrics.Config{CaddyMetricsRegistry: registry, Logger: zaptest.NewLogger(t)})
-			require.NoError(t, err)
-			for _, failOpen := range []bool{false, true} {
-				a := newAppSec(server.URL, "key", 0, time.Second, failOpen, zaptest.NewLogger(t), provider)
-				err := a.checkRequest(ctx, httptest.NewRequest(http.MethodGet, "/", nil))
-				if failOpen {
-					assert.NoError(t, err)
-				} else {
-					assert.Error(t, err)
-				}
-			}
-
-			assert.Equal(t, float64(2), counterValue(t, registry, "crowdsec_appsec_lapi_requests_failures_total"))
 		})
 	}
 }
