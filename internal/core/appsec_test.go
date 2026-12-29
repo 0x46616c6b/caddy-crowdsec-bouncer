@@ -1011,26 +1011,52 @@ func Test_appsec_checkRequest_challenge(t *testing.T) {
 	}
 }
 
-func TestAppSecLeavesUnknownLengthStreamsForTheOrigin(t *testing.T) {
+func TestAppSecHTTP2Streams(t *testing.T) {
 	ctx := newCaddyVarsContext(t.Context())
 	caddyhttp.SetVar(ctx, caddyhttp.ClientIPVarKey, "192.0.2.1")
 	ctx, _ = httputils.EnsureIP(ctx)
+	const submit = "/crowdsec-internal/challenge/submit"
 	var checks atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		checks.Add(1)
+		assert.Equal(t, 2, r.ProtoMajor)
+		assert.Equal(t, "20", r.Header.Get("X-Crowdsec-Appsec-Http-Version"))
+		if r.Header.Get("X-Crowdsec-Appsec-Uri") == submit {
+			assert.Equal(t, http.MethodPost, r.Method)
+			body, err := io.ReadAll(r.Body)
+			assert.NoError(t, err)
+			assert.Equal(t, "proof", string(body))
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"action":"challenge","user_body_content":"ok"}`)
+			return
+		}
+		assert.Equal(t, "/stream", r.Header.Get("X-Crowdsec-Appsec-Uri"))
 		assert.Equal(t, http.MethodGet, r.Method)
 		assert.Equal(t, http.MethodPost, r.Header.Get("X-Crowdsec-Appsec-Verb"))
 		assert.Equal(t, int64(0), r.ContentLength)
+		_, _ = io.WriteString(w, `{"action":"allow","http_status":200}`)
 	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
 	t.Cleanup(server.Close)
 
 	a := newAppSec(server.URL, "key", 5, time.Second, false, zaptest.NewLogger(t), &metrics.Provider{})
+	// Keep the AppSec transport and trust the test server's certificate.
+	a.client.Transport.(*http.Transport).TLSClientConfig = server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	t.Cleanup(a.client.CloseIdleConnections)
+
+	r := httptest.NewRequest(http.MethodPost, submit, strings.NewReader("proof"))
+	r.ProtoMajor, r.ProtoMinor, r.ContentLength = 2, 0, -1
+	var decision *AppSecError
+	require.ErrorAs(t, a.checkRequest(ctx, r), &decision)
+	assert.Equal(t, "challenge", decision.Action)
+	assert.Equal(t, int32(1), checks.Load())
+
 	stream := bytes.NewBufferString("streaming request")
-	r := httptest.NewRequest(http.MethodPost, "/stream", stream)
-	r.ProtoMajor = 2
-	r.ContentLength = -1
+	r = httptest.NewRequest(http.MethodPost, "/stream", stream)
+	r.ProtoMajor, r.ProtoMinor, r.ContentLength = 2, 0, -1
 	require.NoError(t, a.checkRequest(ctx, r))
-	assert.Equal(t, int32(1), checks.Load(), "AppSec must still check the request headers")
+	assert.Equal(t, int32(2), checks.Load(), "AppSec must still check the request headers")
 	assert.Equal(t, "streaming request", stream.String(), "AppSec must not read the open stream")
 }
 
@@ -1051,6 +1077,7 @@ func TestAppSecSubmissionLimit(t *testing.T) {
 		contentLength int64
 	}{
 		{name: "HTTP/1.1 with declared length", limit: 5, size: 6, protoMajor: 1, contentLength: 6},
+		{name: "HTTP/2 with declared length", limit: 5, size: 6, protoMajor: 2, contentLength: 6},
 		{name: "HTTP/2 without length", limit: 5, size: 6, protoMajor: 2, contentLength: -1},
 		{name: "HTTP/2 without length exceeds default limit", limit: 0, size: (10 << 20) + 1, protoMajor: 2, contentLength: -1},
 		{name: "HTTP/3 without length", limit: 5, size: 6, protoMajor: 3, contentLength: -1},
