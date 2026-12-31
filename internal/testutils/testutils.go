@@ -1,7 +1,6 @@
 package testutils
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -25,8 +24,8 @@ import (
 
 const (
 	containerImage = "crowdsecurity/crowdsec:slim"
-	//containerImage = "crowdsec-local"
-	testAPIKey = "testbouncer1key"
+	appSecImage    = "crowdsecurity/crowdsec:v1.8.1"
+	testAPIKey     = "testbouncer1key"
 )
 
 // Container is a running CrowdSec instance, optionally with its AppSec
@@ -123,11 +122,26 @@ func StartCrowdSecContainer(ctx context.Context, logger log.Logger) (*Container,
 }
 
 const appSecConfig = `listen_addr: 0.0.0.0:7422
-appsec_config: crowdsecurity/appsec-default
+appsec_configs:
+  - crowdsecurity/appsec-default
+  - local/test-challenge
 name: appsec-test
 source: appsec
 labels:
   type: appsec
+`
+
+// Keep the challenge flow deterministic and scoped to the two test routes.
+const challengeConfig = `name: local/test-challenge
+inband:
+  pre_eval:
+    - filter: req.URL.Path == "/test-grant" && !HasValidChallengeCookie()
+      apply:
+        - GrantChallengeCookie("relay test", "60s")
+  post_eval:
+    - filter: req.URL.Path == "/test-challenge" && !HasValidChallengeCookie()
+      apply:
+        - SendChallenge()
 `
 
 // NewAppSecContainer starts a CrowdSec container with AppSec enabled, scoped to
@@ -181,7 +195,7 @@ func StartAppSecContainer(ctx context.Context, logger log.Logger) (*Container, f
 
 	initContainer, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        containerImage,
+			Image:        appSecImage,
 			Mounts:       mounts,
 			ExposedPorts: []string{"8080/tcp"},
 			WaitingFor:   wait.ForLog("CrowdSec Local API listening on 0.0.0.0:8080"),
@@ -213,6 +227,18 @@ func StartAppSecContainer(ctx context.Context, logger log.Logger) (*Container, f
 		}
 	}
 
+	// Populate the mounted volume while the init container is running.
+	// Podman hides files copied before startup when it mounts /etc/crowdsec.
+	for path, config := range map[string]string{
+		"/etc/crowdsec/acquis.d/appsec.yaml":               appSecConfig,
+		"/etc/crowdsec/appsec-configs/test-challenge.yaml": challengeConfig,
+	} {
+		if err := initContainer.CopyToContainer(ctx, []byte(config), path, 0644); err != nil {
+			_ = initContainer.Terminate(ctx)
+			return nil, func() {}, fmt.Errorf("failed installing %s: %w", path, err)
+		}
+	}
+
 	// allow the container some slack before shutting it down again
 	time.Sleep(1 * time.Second)
 
@@ -226,7 +252,7 @@ func StartAppSecContainer(ctx context.Context, logger log.Logger) (*Container, f
 
 	c, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        containerImage,
+			Image:        appSecImage,
 			Mounts:       mounts,
 			ExposedPorts: []string{"8080/tcp", "7422/tcp"},
 			WaitingFor:   wait.ForLog("Appsec Runner ready to process event"),
@@ -236,12 +262,6 @@ func StartAppSecContainer(ctx context.Context, logger log.Logger) (*Container, f
 				"NO_HUB_UPGRADE":           "true",
 				"LEVEL_DEBUG":              "true",
 				"DEBUG":                    "true",
-			},
-			Files: []testcontainers.ContainerFile{
-				{
-					Reader:            bytes.NewBufferString(appSecConfig),
-					ContainerFilePath: "/etc/crowdsec/acquis.d/appsec.yaml",
-				},
 			},
 		},
 		Started: true,

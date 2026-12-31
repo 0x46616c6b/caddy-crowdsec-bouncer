@@ -51,6 +51,19 @@ func TestHTTPBlocksBannedIP(t *testing.T) {
 	assert.Equal(t, allowedBody, body)
 }
 
+func TestHTTPChallengeDecisionWithoutAppSecResponseIsBanned(t *testing.T) {
+	container := sharedCrowdSec(t)
+	h := testutils.NewHarness(t)
+	h.Load(t, config(t, h, container,
+		withStreaming(false), withCaddyError(), withErrorPage("{http.vars.crowdsec.remediation}")))
+
+	ip := testutils.NextTestIP(t)
+	testutils.BanTyped(t, container, ip, "challenge", time.Minute)
+	resp, body := h.Get(t, "/", ip)
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+	assert.Equal(t, "ban", body)
+}
+
 func TestHTTPThrottleServesRetryAfter(t *testing.T) {
 	container := sharedCrowdSec(t)
 	h := testutils.NewHarness(t)

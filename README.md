@@ -104,11 +104,20 @@ Configuration using a Caddyfile is supported for HTTP handlers and Layer 4 match
 | `ticker_interval`       | Interval for pulling decisions from the Local API.                                                                                                                  | `60s`                    |
 | `lapi_timeout`          | Maximum time for a live decision lookup, and for the background periodic decision pull and metrics push. The initial decision pull gets a larger derived budget.   | `10s`                    |
 | `enable_hard_fails`     | Caddy fails to start if CrowdSec API is unreachable.                                                                                                                | `false`                  |
-| `appsec_url`            | The URL of the CrowdSec AppSec component.                                                                                                                           | `<empty>` *(disabled)*   |
+| `appsec_url`            | The URL of the CrowdSec AppSec component. Required when a route uses the `appsec` handler, unless `appsec_fail_open` is enabled.                                    | `<empty>` *(disabled)*   |
 | `appsec_max_body_bytes` | Maximum request body size sent to AppSec. By default, only challenge submissions have a size limit (10 MiB).                                                        | `0`                      |
 | `appsec_timeout`        | Maximum time for request to AppSec component.                                                                                                                       | `2s`                     |
-| `appsec_fail_open`      | Allow ordinary requests on AppSec connection errors or unexpected HTTP statuses. Internal challenge endpoints never reach the upstream.                              | `false`                  |
+| `appsec_fail_open`      | Allow requests when the AppSec component is unreachable, times out, or errors (401, 404, 500, ...). Otherwise a Caddy error (503, 500). Blocks are always enforced. | `false`                  |
 | `enable_caddy_error`    | Propagates decisions as Caddy errors to allow custom error pages. **Warning:** Ensure `handle_errors` routes are strictly static to avoid resource exhaustion (DoS).| `false`                  |
+
+The bouncer also helps catch configuration mistakes early:
+
+- **When the config is loaded**, also by `caddy validate`, a malformed `appsec_url` is rejected. So is an empty `appsec_url` when a route uses the `appsec` handler, such as when it's an environment variable that isn't set, as the handler would let every request through without checking it. With `appsec_fail_open` enabled, that's allowed, with a warning when the config is started.
+- **When the config is started**, a warning is logged if `appsec_url` is set but no route uses the `appsec` handler. `caddy validate` doesn't start the config, so it doesn't log this.
+- **At startup**, it checks in the background whether it can use the AppSec component (only when an `appsec` handler uses it) and, in live mode, the Local API. This doesn't delay startup.
+  - If a component responds but rejects the check, for example because of a wrong `api_key`, a wrong `appsec_url` path, or an `appsec_url` that isn't the AppSec component, an error is logged that names the settings to check. Fix these: with `appsec_fail_open` disabled, a wrong `api_key`, a wrong path, or an `appsec_url` that isn't the AppSec component makes every request the `appsec` handler checks fail. The AppSec component also rejects the `api_key` when it can't reach the Local API to check it, so the error mentions that too.
+  - If a component can't be reached or is temporarily unavailable (429, 502, 503, 504), a warning is logged instead, as it may still be starting.
+  - The Local API isn't checked this way in streaming mode, where the initial decision pull already reports it, or with `enable_hard_fails`.
 
 #### Variables
 
@@ -188,9 +197,13 @@ caddy run --config Caddyfile
 
 #### Bot Detection
 
-The AppSec HTTP Handler supports CrowdSec [bot detection](https://docs.crowdsec.net/docs/next/appsec/bot_detection/intro/) (CrowdSec v1.8.0+).
-When the AppSec component asks for a challenge, the handler relays the challenge page, its assets and the results of challenge submissions under `/crowdsec-internal/challenge/` to the client as-is, without passing the request on to the upstream.
-A `challenge` decision coming from the Local API has no challenge to serve, and is enforced as a ban instead.
+The AppSec HTTP Handler supports CrowdSec [bot detection](https://docs.crowdsec.net/docs/appsec/bot_detection/intro/) (CrowdSec v1.8.0+).
+Caddy does not follow redirects from the AppSec endpoint. Browser redirects are relayed through the challenge response.
+When AppSec requests a challenge, Caddy serves the page at the requested URL. Route `/crowdsec-internal/challenge/*` through the same AppSec handler so it can serve the assets and process the submission. These internal requests never reach the upstream, even when fail-open is enabled.
+Caddy forwards the response status, replaces matching headers, removes connection-specific headers and sets the content length. It sends each cookie separately and adds `Secure` on TLS connections to Caddy. If a proxy terminates TLS and forwards plain HTTP, Caddy cannot infer HTTPS from that connection.
+The handler records `challenge` in the request variables. Relaying a page, asset or submission result does not increment `crowdsec_requests_blocked`.
+
+A `challenge` decision from the Local API has no page to serve. Caddy enforces and records it as a `ban`.
 See [examples/bot-detection](examples/bot-detection) for a complete setup.
 
 Some things to keep in mind:

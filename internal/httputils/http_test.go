@@ -125,17 +125,6 @@ func TestWriteResponse_Throttle(t *testing.T) {
 	})
 }
 
-func TestWriteResponse_Challenge(t *testing.T) {
-	logger := zaptest.NewLogger(t)
-
-	// a challenge decision from the LAPI has nothing to render, and is enforced as a ban
-	w := httptest.NewRecorder()
-	err := WriteResponse(w, logger, "challenge", "192.168.1.1", "", 0, false)
-
-	require.NoError(t, err)
-	assert.Equal(t, http.StatusForbidden, w.Code)
-}
-
 func TestWriteChallengeResponse(t *testing.T) {
 	w := httptest.NewRecorder()
 	w.Header().Set("Content-Security-Policy", "default-src 'none'")
@@ -183,7 +172,7 @@ func TestSetBlockVars(t *testing.T) {
 	assert.Equal(t, "crowdsec.origin", OriginVarKey)
 	assert.Equal(t, "crowdsec.duration", DurationVarKey)
 
-	// The handlers set vars on a context derived from the request's context, 
+	// The handlers set vars on a context derived from the request's context,
 	// so the request context is what the logger sees.
 	requestCtx := newCaddyVarsContext(t.Context())
 	handlerCtx := newContext(requestCtx, netip.MustParseAddr("127.0.0.1"))

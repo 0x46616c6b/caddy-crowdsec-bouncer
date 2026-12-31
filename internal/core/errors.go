@@ -21,8 +21,7 @@ func (a AppSecError) Error() string {
 // for a "challenge" remediation: the challenge page, one of its assets, or the
 // result of a challenge submission.
 type Challenge struct {
-	StatusCode int
-	Headers    http.Header
-	Cookies    []string
-	Body       string
+	Headers http.Header `json:"user_headers"`
+	Cookies []string    `json:"user_cookies"`
+	Body    string      `json:"user_body_content"`
 }

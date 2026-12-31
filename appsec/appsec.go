@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
-	"strings"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
@@ -60,6 +59,9 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 		return fmt.Errorf("getting crowdsec app: %v", err)
 	}
 	h.crowdsec = crowdsecAppIface.(*crowdsec.CrowdSec)
+	if err := h.crowdsec.MarkAppSecHandlerUsed(); err != nil {
+		return err // Caddy adds the module, as in "provision http.handlers.appsec: ..."
+	}
 
 	h.logger = ctx.Logger(h)
 
@@ -99,62 +101,38 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	ctx = h.crowdsec.IncrementProcessedRequests(ctx, server, module, ip.Is6())
 
 	r = r.WithContext(ctx)
-	var a *core.AppSecError
-	if err := h.crowdsec.CheckRequest(ctx, r); err != nil && !errors.As(err, &a) {
+	err := h.crowdsec.CheckRequest(ctx, r)
+	if err == nil {
+		return next.ServeHTTP(w, r)
+	}
+	decision, ok := errors.AsType[*core.AppSecError](err)
+	if !ok {
 		return err
 	}
 
-	// Only AppSec can serve these endpoints. Count a pass-through result
-	// (including fail-open) once, as the ban we actually serve.
-	internalChallenge := strings.HasPrefix(r.URL.Path, "/crowdsec-internal/challenge/")
-	if internalChallenge && (a == nil || a.Action == "allow" || a.Action == "log") {
-		httputils.SetBlockVars(ctx, module, "ban", module, "")
-		h.crowdsec.IncrementBlockedRequests(server, module, "ban", ip.Is6())
-		return httputils.WriteResponse(w, h.logger, "ban", ip.String(), "", http.StatusForbidden, h.crowdsec.EnableCaddyError)
-	}
-
-	if a != nil {
-		switch a.Action {
-		case "allow":
-			// nothing to do
-			h.crowdsec.IncrementBlockedRequests(server, module, "bypass", ip.Is6()) // TODO: properly set the action that was performed
-		case "log":
-			h.logger.Info("appsec rule triggered", zap.String("ip", ip.String()), zap.String("action", a.Action))
-			h.crowdsec.IncrementBlockedRequests(server, module, "log", ip.Is6()) // TODO: properly set the action that was performed
-		case "challenge":
-			// The challenge page, its assets and the result of a challenge
-			// submission are all served by the AppSec component, and must
-			// never reach the upstream.
-			httputils.SetBlockVars(ctx, module, a.Action, module, a.Duration)
-			h.crowdsec.IncrementBlockedRequests(server, module, a.Action, ip.Is6())
-
-			c := a.Challenge
-			if c == nil {
-				return httputils.WriteResponse(w, h.logger, a.Action, ip.String(), a.Duration, http.StatusForbidden, h.crowdsec.EnableCaddyError)
-			}
-			h.logger.Debug("serving appsec challenge response", zap.String("ip", ip.String()), zap.Int("status", c.StatusCode))
-			return httputils.WriteChallengeResponse(w, c.StatusCode, c.Headers, c.Cookies, c.Body, r.TLS != nil)
-		default:
-			// AppSec blocks have no CrowdSec decision behind them, so the module
-			// doubles as the origin, matching how they're counted in the metrics.
-			httputils.SetBlockVars(ctx, module, a.Action, module, a.Duration)
-
-			if err := httputils.WriteResponse(w, h.logger, a.Action, ip.String(), a.Duration, a.StatusCode, h.crowdsec.EnableCaddyError); err != nil {
-				h.crowdsec.IncrementBlockedRequests(server, module, a.Action, ip.Is6()) // TODO: properly set the action that was performed
-				return err
-			}
-
-			h.crowdsec.IncrementBlockedRequests(server, module, a.Action, ip.Is6()) // TODO: properly set the action that was performed
-			return nil
+	switch decision.Action {
+	case "allow":
+		h.crowdsec.IncrementBlockedRequests(server, module, "bypass", ip.Is6())
+		return next.ServeHTTP(w, r)
+	case "log":
+		h.logger.Info("appsec rule triggered", zap.String("ip", ip.String()), zap.String("action", decision.Action))
+		h.crowdsec.IncrementBlockedRequests(server, module, "log", ip.Is6())
+		return next.ServeHTTP(w, r)
+	case "challenge":
+		c := decision.Challenge
+		if c == nil {
+			decision = &core.AppSecError{Action: "ban", StatusCode: http.StatusForbidden, Err: err}
+			break
 		}
+		httputils.SetBlockVars(ctx, module, decision.Action, module, decision.Duration)
+		h.logger.Debug("serving appsec challenge response", zap.String("ip", ip.String()), zap.Int("status", decision.StatusCode))
+		return httputils.WriteChallengeResponse(w, decision.StatusCode, c.Headers, c.Cookies, c.Body, r.TLS != nil)
 	}
 
-	// Continue down the handler stack
-	if err := next.ServeHTTP(w, r); err != nil {
-		return err
-	}
-
-	return nil
+	// AppSec blocks have no LAPI decision, so the module doubles as the origin.
+	httputils.SetBlockVars(ctx, module, decision.Action, module, decision.Duration)
+	h.crowdsec.IncrementBlockedRequests(server, module, decision.Action, ip.Is6())
+	return httputils.WriteResponse(w, h.logger, decision.Action, ip.String(), decision.Duration, decision.StatusCode, h.crowdsec.EnableCaddyError)
 }
 
 // UnmarshalCaddyfile implements caddyfile.Unmarshaler.

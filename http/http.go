@@ -106,6 +106,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	if !isAllowed {
 		// TODO: maybe some configuration to override the type of action with a ban, some default, something like that?
 		typ := *decision.Type
+		if typ == "challenge" {
+			// A Local API decision has no page to serve. Record the ban we apply.
+			typ = "ban"
+		}
 		value := *decision.Value
 		duration := *decision.Duration
 		origin := *decision.Origin

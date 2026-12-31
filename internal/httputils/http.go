@@ -92,11 +92,6 @@ func WriteResponse(w http.ResponseWriter, logger *zap.Logger, typ, value, durati
 	case "throttle":
 		logger.Debug(fmt.Sprintf("serving throttle response to %s", value))
 		return writeThrottleResponse(w, duration, useCaddyError)
-	case "challenge":
-		// A challenge decision from the LAPI has no challenge content to
-		// serve, so it is enforced as a ban.
-		logger.Debug(fmt.Sprintf("serving challenge (ban) response to %s", value))
-		return writeBanResponse(w, statusCode, useCaddyError)
 	default:
 		logger.Warn(fmt.Sprintf("got crowdsec decision type: %s", typ))
 		logger.Debug(fmt.Sprintf("serving ban response to %s", value))

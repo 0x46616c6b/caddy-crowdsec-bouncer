@@ -9,13 +9,22 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path"
 	"strings"
 	"time"
 
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"go.uber.org/zap"
+	"golang.org/x/net/http/httpguts"
 
 	"github.com/hslatman/caddy-crowdsec-bouncer/internal/httputils"
 	"github.com/hslatman/caddy-crowdsec-bouncer/internal/metrics"
+)
+
+const (
+	challengePrefix = "/crowdsec-internal/challenge/"
+	challengeSubmit = challengePrefix + "submit"
 )
 
 type appsec struct {
@@ -37,8 +46,13 @@ func newAppSec(apiURL, apiKey string, maxBodySize int, timeout time.Duration, fa
 		logger:      logger,
 		client: &http.Client{
 			Timeout: timeout,
-			// Only the AppSec response envelope can redirect a browser.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			// The AppSec component doesn't redirect, so a redirect is an
+			// unexpected status, as for a wrong path. Following it would send the
+			// API key in X-Crowdsec-Appsec-Api-Key to wherever it points, also to
+			// another host, and drop the request body for a 301, 302 or 303.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 			Transport: &http.Transport{
 				Proxy: http.ProxyFromEnvironment,
 				DialContext: (&net.Dialer{
@@ -60,11 +74,8 @@ type appsecResponse struct {
 	Action     string `json:"action"`
 	StatusCode int    `json:"http_status"`
 
-	// The fields below are only set for the "challenge" action, and describe
-	// the response to relay to the client as-is.
-	UserBodyContent string              `json:"user_body_content"`
-	UserHeaders     map[string][]string `json:"user_headers"`
-	UserCookies     []string            `json:"user_cookies"`
+	// Only a challenge needs a second decode of the response.
+	challenge *Challenge
 }
 
 // hopByHopHeaders are connection-specific headers that must not be forwarded to
@@ -85,18 +96,41 @@ var hopByHopHeaders = map[string]struct{}{
 }
 
 func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
+	// Classify both forms locally, but send AppSec the original request URI.
+	clean := path.Clean(r.URL.Path)
+	submission := r.Method == http.MethodPost && clean == challengeSubmit
+	err := a.inspectRequest(ctx, r, submission)
+	if !strings.HasPrefix(r.URL.Path, challengePrefix) && !strings.HasPrefix(clean+"/", challengePrefix) {
+		return err
+	}
+
+	// Only AppSec can serve internal endpoints. Never pass an allow, log
+	// or fail-open result on these paths to the origin.
+	if err != nil {
+		decision, ok := errors.AsType[*AppSecError](err)
+		if !ok || (decision.Action != "allow" && decision.Action != "log") {
+			return err
+		}
+	}
+	return appsecBan("internal challenge endpoint was not served")
+}
+
+func (a *appsec) inspectRequest(ctx context.Context, r *http.Request, submission bool) error {
 	if a.apiURL == "" {
 		return nil // AppSec component not enabled; skip check
 	}
 
 	originalIP, ok := httputils.FromContext(ctx)
 	if !ok {
-		return errors.New("could not retrieve netip.Addr from context")
+		// not a problem with the AppSec component, so fail open doesn't apply
+		return caddyhttp.Error(http.StatusInternalServerError, errors.New("could not retrieve netip.Addr from context"))
 	}
 
 	// Challenge proofs are finite even when HTTP/2 omits Content-Length.
-	submission := r.Method == http.MethodPost && r.URL.Path == "/crowdsec-internal/challenge/submit"
-	var method = http.MethodGet
+	method := http.MethodGet
+	if submission {
+		method = http.MethodPost
+	}
 	var body io.ReadCloser = http.NoBody
 	var contentLength = 0
 	switch {
@@ -110,31 +144,41 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 			if limit <= 0 {
 				limit = 10 << 20 // CrowdSec's default of 10 MiB
 			}
+			if r.ContentLength > int64(limit) {
+				return &AppSecError{Err: &http.MaxBytesError{Limit: int64(limit)}, Action: "ban", StatusCode: http.StatusRequestEntityTooLarge}
+			}
 			bodyReader = http.MaxBytesReader(nil, r.Body, int64(limit))
 		} else if a.maxBodySize > 0 {
 			bodyReader = io.LimitReader(r.Body, int64(a.maxBodySize))
 		}
 
 		data, err := io.ReadAll(bodyReader)
+
+		// reset the original request body: buffered prefix + unread remainder.
+		// This is also done when reading failed, so that the body is unchanged
+		// for whatever handles the request after the error.
+		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(data), r.Body))
+
 		if err != nil {
 			var tooLarge *http.MaxBytesError
 			if submission && errors.As(err, &tooLarge) {
 				return &AppSecError{Err: err, Action: "ban", StatusCode: http.StatusRequestEntityTooLarge}
 			}
-			return err
+			return bodyReadError(ctx, fmt.Errorf("reading request body for AppSec: %w", err))
 		}
 
 		method = http.MethodPost
 		body = io.NopCloser(bytes.NewReader(data))
 		contentLength = len(data)
-
-		// reset the original request body: buffered prefix + unread remainder
-		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(data), r.Body))
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, a.apiURL, body)
 	if err != nil {
-		return err
+		// the error contains the AppSec URL, so it's only logged
+		a.logger.Error("invalid appsec component URL", zap.Error(err), zap.String("appsec_url", a.apiURL))
+		// The AppSec component can't be used, so fail open applies, as for a wrong
+		// path in appsec_url. Validate already rejects such a URL, though.
+		return a.failOpenOrErr(http.StatusInternalServerError, errors.New("invalid appsec component URL"))
 	}
 
 	// tokens named in the Connection header are themselves hop-by-hop and must
@@ -159,15 +203,10 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 			req.Header.Add(key, value)
 		}
 	}
-	req.Header.Set("X-Crowdsec-Appsec-Ip", originalIP.String())
 	// only the origin-form (path and query) is forwarded; absolute-form request
 	// targets result in a URI with a scheme, which CrowdSec (1.8.3+) rejects.
-	req.Header.Set("X-Crowdsec-Appsec-Uri", r.URL.RequestURI())
-	req.Header.Set("X-Crowdsec-Appsec-Host", r.Host)
-	req.Header.Set("X-Crowdsec-Appsec-Verb", r.Method)
-	req.Header.Set("X-Crowdsec-Appsec-Api-Key", a.apiKey)
-	req.Header.Set("X-Crowdsec-Appsec-User-Agent", r.Header.Get("User-Agent"))
-	req.Header.Set("User-Agent", userAgentName)
+	a.setAppSecHeaders(req, originalIP.String(), r.URL.RequestURI(), r.Host, r.Method, r.Header.Get("User-Agent"))
+	req.Header.Set("X-Crowdsec-Appsec-Http-Version", fmt.Sprintf("%d%d", r.ProtoMajor, r.ProtoMinor))
 
 	// explicitly setting the content length results in CrowdSec (1.6.4) properly
 	// accepting the request body. Without this the Content-Length header won't be
@@ -180,64 +219,220 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 	a.metricsProvider.IncrementTotalAppSecCalls()
 	resp, err := a.client.Do(req)
 	if err != nil {
-		// A canceled request context means the downstream client went away
-		// before the AppSec check completed. This is not considered an error.
 		if errors.Is(err, context.Canceled) {
-			return nil
+			return clientWentAwayError()
 		}
 
 		a.metricsProvider.IncrementTotalAppSecErrors()
 		a.logger.Error("appsec component unavailable", zap.Error(err), zap.String("appsec_url", a.apiURL))
-		return a.failOpenOrErr(err)
+
+		// The error contains the AppSec URL, which must not end up in
+		// {http.error.message}; it's logged above instead. Both are a 503, but
+		// the messages tell them apart.
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return a.failOpenOrErr(http.StatusServiceUnavailable, errors.New("appsec component timed out"))
+		}
+		return a.failOpenOrErr(http.StatusServiceUnavailable, errors.New("appsec component unavailable"))
 	}
 	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
 
-	switch resp.StatusCode {
-	case 200:
+	// The AppSec component sends its decision with any status, so that a custom
+	// passed_http_code or blocked_http_code is honored, also when it's a status
+	// the AppSec component uses for its own errors, such as 401 or 500. Those
+	// errors come without a body. That's a 200 too, which the AppSec component
+	// sends with its decision.
+	decision, ok, empty, err := readAppSecResponse(resp)
+	if errors.Is(err, context.Canceled) {
+		return clientWentAwayError()
+	}
+	if ok {
+		if decision.Action == "allow" && resp.StatusCode != http.StatusForbidden {
+			return nil
+		}
+
+		if decision.StatusCode != 0 && (decision.StatusCode < 200 || decision.StatusCode > 599) {
+			return a.invalidResponse("invalid status")
+		}
+		if decision.Action == "challenge" {
+			return a.challengeError(decision)
+		}
+		return &AppSecError{Err: errors.New("appsec rule triggered"), Action: decision.Action, StatusCode: decision.StatusCode}
+	}
+
+	// A 403 without a usable decision is still a block, even with fail-open.
+	if resp.StatusCode == http.StatusForbidden {
+		a.metricsProvider.IncrementTotalAppSecErrors()
+		a.logger.Error("no decision in appsec component response; blocking request", zap.Error(err), zap.String("appsec_url", a.apiURL))
+		return appsecBan("missing or unreadable decision")
+	}
+
+	if isEmptyPass(resp.StatusCode, empty) {
 		return nil
-	case 401:
+	}
+
+	// Without a decision, the request wasn't checked.
+	a.metricsProvider.IncrementTotalAppSecErrors()
+	is2xx := resp.StatusCode >= 200 && resp.StatusCode < 300
+	switch {
+	case is2xx && err != nil:
+		// the decision may have been cut off
+		a.logger.Error("failed reading appsec component response", zap.Error(err), zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
+		return a.failOpenOrErr(http.StatusServiceUnavailable, fmt.Errorf("failed reading appsec component response: %s", resp.Status))
+	case is2xx:
+		// such as a web page or an empty 200, which means appsec_url points
+		// somewhere else
+		a.logger.Error("appsec component responded without a decision", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
+		return a.failOpenOrErr(http.StatusInternalServerError, fmt.Errorf("appsec component responded without a decision: %s", resp.Status))
+	case resp.StatusCode == http.StatusUnauthorized:
 		a.logger.Error("appsec component not authenticated", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
-		return a.failOpenOrErr(fmt.Errorf("appsec component not authenticated: %s", resp.Status))
-	case 403:
-		responseBody, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return appsecBan(err)
-		}
-
-		var r appsecResponse
-		if err := json.Unmarshal(responseBody, &r); err != nil {
-			return appsecBan(err)
-		}
-		if r.Action == "" || (r.StatusCode != 0 && (r.StatusCode < 200 || r.StatusCode > 599)) {
-			return appsecBan(errors.New("invalid appsec response"))
-		}
-
-		if r.Action == "challenge" {
-			return a.challengeError(r)
-		}
-
-		return &AppSecError{Err: errors.New("appsec rule triggered"), Action: r.Action, Duration: "", StatusCode: r.StatusCode}
-	case 500:
+		return a.failOpenOrErr(http.StatusInternalServerError, fmt.Errorf("appsec component not authenticated: %s", resp.Status))
+	case resp.StatusCode == http.StatusInternalServerError:
 		a.logger.Error("appsec component internal error", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
-		return a.failOpenOrErr(fmt.Errorf("appsec component internal error: %s", resp.Status))
+		return a.failOpenOrErr(http.StatusInternalServerError, fmt.Errorf("appsec component internal error: %s", resp.Status))
+	case isTemporarilyUnavailable(resp.StatusCode):
+		// such as from a proxy in front of the AppSec component that rate limits
+		// or can't reach it
+		a.logger.Error("appsec component returned unexpected status", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
+		return a.failOpenOrErr(http.StatusServiceUnavailable, fmt.Errorf("appsec component returned unexpected status: %s", resp.Status))
 	default:
-		a.logger.Error("appsec component returned unsupported status", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
-		return a.failOpenOrErr(fmt.Errorf("appsec component returned unsupported status: %s", resp.Status))
+		// such as the 404 for a wrong path in appsec_url, which means the bouncer
+		// is misconfigured
+		a.logger.Error("appsec component returned unexpected status", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
+		return a.failOpenOrErr(http.StatusInternalServerError, fmt.Errorf("appsec component returned unexpected status: %s", resp.Status))
 	}
 }
 
-func appsecBan(err error) *AppSecError {
-	return &AppSecError{Err: err, Action: "ban", StatusCode: http.StatusForbidden}
+// setAppSecHeaders sets the headers that describe the request to check to the
+// AppSec component, and authenticate with it.
+func (a *appsec) setAppSecHeaders(req *http.Request, ip, uri, host, verb, userAgent string) {
+	req.Header.Set("X-Crowdsec-Appsec-Ip", ip)
+	req.Header.Set("X-Crowdsec-Appsec-Uri", uri)
+	req.Header.Set("X-Crowdsec-Appsec-Host", host)
+	req.Header.Set("X-Crowdsec-Appsec-Verb", verb)
+	req.Header.Set("X-Crowdsec-Appsec-Api-Key", a.apiKey)
+	req.Header.Set("X-Crowdsec-Appsec-User-Agent", userAgent)
+	req.Header.Set("User-Agent", userAgentName)
+}
+
+// ping checks whether the AppSec component can be used, by having it check a
+// benign request, so that a wrong appsec_url or api_key shows up at startup
+// instead of on each request. It works if it responds with a decision, or with
+// an empty 204 (a passed_http_code that can't have a body). A failure that may
+// resolve by itself, such as an AppSec component that's still starting, is an
+// [unreachableError]. Unlike checkRequest, it doesn't update the AppSec
+// metrics, and the error it returns can contain the AppSec URL, as it's only
+// logged.
+func (a *appsec) ping(ctx context.Context) error {
+	if a.apiURL == "" {
+		return nil // AppSec component not enabled
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.apiURL, http.NoBody)
+	if err != nil {
+		return fmt.Errorf("invalid appsec component URL: %w", err)
+	}
+	a.setAppSecHeaders(req, "127.0.0.1", "/", "localhost", http.MethodGet, userAgentName)
+
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return unreachableError{fmt.Errorf("appsec component unavailable: %w", err)}
+	}
+	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
+
+	_, ok, empty, err := readAppSecResponse(resp)
+	if err != nil {
+		return unreachableError{fmt.Errorf("reading appsec component response: %w", err)}
+	}
+	if ok {
+		return nil
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		// The AppSec component sends its decision with a 2xx, unless it's a
+		// passed_http_code of 204, which can't have a body. Anything else, such
+		// as a web page or an empty 200, means appsec_url points somewhere else,
+		// and every request would fail, or be allowed without being checked with
+		// fail open enabled.
+		if isEmptyPass(resp.StatusCode, empty) {
+			return nil
+		}
+		return fmt.Errorf("appsec component responded without a decision: %s", resp.Status)
+	}
+	if isTemporarilyUnavailable(resp.StatusCode) {
+		return unreachableError{fmt.Errorf("appsec component temporarily unavailable: %s", resp.Status)}
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		// The AppSec component also responds with 401 when it can't reach the
+		// LAPI to check an API key it hasn't cached yet. That's not necessarily
+		// temporary, and every request it checks fails until it can.
+		return fmt.Errorf("appsec component not authenticated: %s; the api_key is wrong, or the AppSec component can't reach the CrowdSec LAPI to check it", resp.Status)
+	}
+
+	return fmt.Errorf("appsec component returned unexpected status: %s", resp.Status)
+}
+
+// clientWentAwayError is returned when the downstream client went away during
+// the AppSec check, which net/http signals by canceling the request context.
+// That's not a problem with the AppSec component, so it's not counted as an
+// AppSec error, but the request wasn't checked either, so it must not be
+// handled further, also with fail open enabled. The status is 499, as for a
+// client that went away while its body was read.
+func clientWentAwayError() error {
+	return caddyhttp.Error(statusClientClosedRequest, fmt.Errorf("client went away during AppSec check: %w", context.Canceled))
+}
+
+// isEmptyPass reports whether a response without a body passes the request.
+// The AppSec component sends its decision with any status, except for a
+// passed_http_code of 204, which can't have a body, and for its own errors,
+// such as a 401 or 500. An empty 200 isn't from the AppSec component, but
+// such as from Caddy when no route handles the request.
+func isEmptyPass(statusCode int, empty bool) bool {
+	return empty && statusCode == http.StatusNoContent
+}
+
+// readAppSecResponse reads the decision the AppSec component sends in its
+// response body. ok reports whether the body holds one, and empty whether there
+// is no body, as for a passed_http_code of 204, which can't have one. The error
+// is only for failing to read the body.
+func readAppSecResponse(resp *http.Response) (decision appsecResponse, ok, empty bool, err error) {
+	responseBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return decision, false, false, err
+	}
+	if len(bytes.TrimSpace(responseBody)) == 0 {
+		return decision, false, true, nil
+	}
+
+	// Challenge fields must never invalidate an unrelated decision. A malformed
+	// challenge still counts as a decision and is enforced as a ban.
+	ok = json.Unmarshal(responseBody, &decision) == nil && decision.Action != ""
+	if ok && decision.Action == "challenge" {
+		var c Challenge
+		if json.Unmarshal(responseBody, &c) == nil {
+			decision.challenge = &c
+		}
+	}
+	return decision, ok, false, nil
+}
+
+func (a *appsec) invalidResponse(reason string) *AppSecError {
+	a.metricsProvider.IncrementTotalAppSecErrors()
+	a.logger.Warn("invalid appsec response, serving ban", zap.String("reason", reason))
+	return appsecBan(reason)
+}
+
+func appsecBan(reason string) *AppSecError {
+	return &AppSecError{Err: errors.New(reason), Action: "ban", StatusCode: http.StatusForbidden}
 }
 
 // challengeError turns a "challenge" response from the AppSec component into an
 // [AppSecError] carrying the response to relay to the client. A challenge
 // without content can't be rendered, so it falls back to a ban, as required by
-// the challenge protocol (https://docs.crowdsec.net/docs/next/appsec/bot_detection/challenge_protocol/).
+// the challenge protocol (https://docs.crowdsec.net/docs/appsec/bot_detection/challenge_protocol/).
 func (a *appsec) challengeError(r appsecResponse) error {
-	if r.UserBodyContent == "" || r.StatusCode == http.StatusNoContent || r.StatusCode == http.StatusResetContent || r.StatusCode == http.StatusNotModified {
-		a.logger.Warn("appsec challenge cannot be served, falling back to ban")
-		return appsecBan(errors.New("unusable appsec challenge"))
+	c := r.challenge
+	if c == nil || c.Body == "" || r.StatusCode == http.StatusNoContent || r.StatusCode == http.StatusResetContent || r.StatusCode == http.StatusNotModified {
+		return a.invalidResponse("unusable challenge")
 	}
 
 	statusCode := r.StatusCode
@@ -247,11 +442,28 @@ func (a *appsec) challengeError(r appsecResponse) error {
 
 	// Framing headers describe the AppSec component's response, not the one
 	// relayed to the client, so they're dropped and left to the server to set.
-	headers := make(http.Header, len(r.UserHeaders))
-	for key, values := range r.UserHeaders {
+	headers := make(http.Header, len(c.Headers))
+	for key, values := range c.Headers {
+		if !httpguts.ValidHeaderFieldName(key) {
+			return a.invalidResponse("invalid challenge header name")
+		}
 		key = http.CanonicalHeaderKey(key)
-		headers[key] = append(headers[key], values...)
+		if _, exists := headers[key]; exists {
+			return a.invalidResponse("ambiguous challenge header")
+		}
+		for _, value := range values {
+			if !httpguts.ValidHeaderFieldValue(value) {
+				return a.invalidResponse("invalid challenge header value")
+			}
+		}
+		headers[key] = values
 	}
+	for _, cookie := range c.Cookies {
+		if cookie == "" || !httpguts.ValidHeaderFieldValue(cookie) {
+			return a.invalidResponse("invalid challenge cookie")
+		}
+	}
+
 	// Connection can name additional fields to drop.
 	for _, value := range headers.Values("Connection") {
 		for token := range strings.SplitSeq(value, ",") {
@@ -262,17 +474,13 @@ func (a *appsec) challengeError(r appsecResponse) error {
 		headers.Del(key)
 	}
 	headers.Del("Content-Length")
+	c.Headers = headers
 
 	return &AppSecError{
 		Err:        errors.New("appsec challenge requested"),
 		Action:     "challenge",
 		StatusCode: statusCode,
-		Challenge: &Challenge{
-			StatusCode: statusCode,
-			Headers:    headers,
-			Cookies:    r.UserCookies,
-			Body:       r.UserBodyContent,
-		},
+		Challenge:  c,
 	}
 }
 
@@ -289,19 +497,65 @@ func isBodyUnreadable(httpReq *http.Request) bool {
 	return httpReq.Body != nil && httpReq.Body != http.NoBody && httpReq.ProtoMajor >= 2 && httpReq.ContentLength < 0
 }
 
-func (a *appsec) failOpenOrErr(err error) error {
+// failOpenOrErr returns nil when fail open is enabled, and a
+// [caddyhttp.HandlerError] with statusCode otherwise. Caddy sets
+// {http.error.status_code} and {http.error.message} only for a HandlerError;
+// a plain error leaves both empty, so a handle_errors route that responds with
+// the status fails. The AppSec component is a dependency of the bouncer, not
+// an upstream it proxies to, so an AppSec component that is temporarily
+// unavailable (unreachable, timed out, or a 429, 502, 503 or 504) is a 503,
+// and one that fails otherwise (wrong API key, internal error, unexpected
+// status) or a misconfigured bouncer is a 500.
+func (a *appsec) failOpenOrErr(statusCode int, err error) error {
 	if a.failOpen {
 		return nil
 	}
 
-	return err
+	return caddyhttp.Error(statusCode, err)
+}
+
+// statusClientClosedRequest is the non-standard status code Caddy's
+// reverse_proxy reports when the client went away before it was served.
+const statusClientClosedRequest = 499
+
+// bodyReadError turns an error reading a request body into a
+// [caddyhttp.HandlerError], so that Caddy responds with a status code and
+// sets {http.error.status_code} and {http.error.message} for handle_errors
+// and the access log; a plain error leaves both empty. An error that already
+// is a [caddyhttp.HandlerError], such as the 413 of Caddy's request_body
+// handler, keeps its status. A read timeout, such as Caddy's read_body
+// timeout, is a 408; the client is still connected and sees it. If the client
+// went away, which net/http signals by canceling the request context, the
+// status is 499, as in Caddy's reverse_proxy. For HTTP/1, net/http cancels
+// the context on a read timeout too, so that's checked first. Any other read
+// error, such as a malformed chunked body or an HTTP/2 body shorter than its
+// Content-Length, is a 400.
+func bodyReadError(ctx context.Context, err error) error {
+	statusCode := http.StatusBadRequest
+	switch {
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		statusCode = http.StatusRequestTimeout
+	case errors.Is(ctx.Err(), context.Canceled):
+		statusCode = statusClientClosedRequest
+	}
+
+	return caddyhttp.Error(statusCode, err)
 }
 
 func (b *Core) logAppSecStatus() {
-	if b.appsec.apiURL == "" {
+	switch {
+	case b.appsec.apiURL == "" && b.appSecHandlerUsed.Load():
+		// only with fail open enabled, as the crowdsec app otherwise rejects the
+		// config when the handler is provisioned; the appsec handler then lets
+		// every request through without checking it
+		b.logger.Warn("a route uses the appsec handler, but appsec_url is empty; requests aren't inspected by AppSec")
+	case b.appsec.apiURL == "":
 		b.logger.Info("appsec disabled")
-		return
+	case !b.appSecHandlerUsed.Load():
+		// such as when the appsec handler was left out of the routes, or isn't
+		// ordered; requests are then not inspected by AppSec at all
+		b.logger.Warn("appsec_url is set, but no route uses the appsec handler", zap.String("appsec_url", b.appsec.apiURL))
+	default:
+		b.logger.Info("appsec enabled")
 	}
-
-	b.logger.Info("appsec enabled")
 }

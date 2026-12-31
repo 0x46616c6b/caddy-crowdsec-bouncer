@@ -36,9 +36,11 @@ const (
 	remediationCaptcha
 	remediationThrottle
 	// remediationUnknown covers types this bouncer doesn't handle
-	// explicitly. WriteResponse serves them as a ban, so they rank
-	// just below one.
+	// explicitly. WriteResponse serves them as a ban.
 	remediationUnknown
+	// LAPI challenges have no page to serve. Enforce them as a ban,
+	// but prefer an explicit ban whenever one is present.
+	remediationChallenge
 	remediationBan
 )
 
@@ -52,6 +54,8 @@ func remediationFrom(typ string) remediation {
 		return remediationCaptcha
 	case "throttle":
 		return remediationThrottle
+	case "challenge":
+		return remediationChallenge
 	case "ban":
 		return remediationBan
 	default:
